@@ -1,11 +1,15 @@
 from flask import Flask, request, jsonify
+from flask_cors import CORS
 import os
 import tempfile
 import cv2
+import numpy as np
+import base64
 from analyzer.pose_estimator import PoseEstimator
 from analyzer.angle_utils import compute_joint_angles
 
 app = Flask(__name__)
+CORS(app)  # Enable CORS for frontend requests
 estimator = PoseEstimator()
 
 @app.route('/')
@@ -14,7 +18,8 @@ def home():
         "message": "GYM Analyzer ML API",
         "version": "1.0.0",
         "endpoints": {
-            "/analyze": "POST - Upload video for pose analysis"
+            "/analyze": "POST - Upload video for pose analysis",
+            "/analyze_frame": "POST - Analyze single video frame"
         }
     })
 
@@ -100,6 +105,87 @@ def analyze():
         except:
             pass
 
+@app.route('/analyze_frame', methods=['POST'])
+def analyze_frame():
+    """
+    Analyze a single video frame for pose estimation.
+    Accepts image data and optional bounding box coordinates.
+    """
+    try:
+        # Check if image data is provided
+        if 'image' not in request.files:
+            return jsonify({"error": "No image provided"}), 400
+        
+        image_file = request.files['image']
+        
+        # Get optional bounding box parameters
+        bbox_x = request.form.get('bbox_x', type=float)
+        bbox_y = request.form.get('bbox_y', type=float)
+        bbox_width = request.form.get('bbox_width', type=float)
+        bbox_height = request.form.get('bbox_height', type=float)
+        
+        # Read image data
+        image_bytes = image_file.read()
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if frame is None:
+            return jsonify({"error": "Could not decode image"}), 400
+        
+        original_height, original_width = frame.shape[:2]
+        
+        # Apply bounding box crop if provided
+        if all(v is not None for v in [bbox_x, bbox_y, bbox_width, bbox_height]):
+            # Convert normalized coordinates to pixels
+            x = int(bbox_x * original_width)
+            y = int(bbox_y * original_height)
+            w = int(bbox_width * original_width)
+            h = int(bbox_height * original_height)
+            
+            # Ensure coordinates are within bounds
+            x = max(0, min(x, original_width - 1))
+            y = max(0, min(y, original_height - 1))
+            w = min(w, original_width - x)
+            h = min(h, original_height - y)
+            
+            # Crop frame to bounding box
+            frame = frame[y:y+h, x:x+w]
+            
+            # Store offset for coordinate adjustment
+            offset_x = x
+            offset_y = y
+        else:
+            offset_x = 0
+            offset_y = 0
+        
+        # Estimate pose for this frame
+        keypoints = estimator.estimate(frame)
+        
+        # Adjust keypoint coordinates if cropped
+        if offset_x != 0 or offset_y != 0:
+            crop_height, crop_width = frame.shape[:2]
+            for kp in keypoints:
+                # Convert from cropped normalized to original normalized
+                kp['x'] = (kp['x'] * crop_width + offset_x) / original_width
+                kp['y'] = (kp['y'] * crop_height + offset_y) / original_height
+        
+        # Compute joint angles
+        angles = compute_joint_angles(keypoints)
+        
+        return jsonify({
+            "status": "success",
+            "frame_width": original_width,
+            "frame_height": original_height,
+            "keypoints": keypoints,
+            "angles": angles,
+            "bbox_applied": bbox_x is not None
+        })
+        
+    except Exception as e:
+        return jsonify({
+            "error": f"Frame analysis failed: {str(e)}"
+        }), 500
+
 def get_mock_data():
     """Return mock pose data for testing"""
     return [
@@ -135,7 +221,8 @@ if __name__ == '__main__':
     print("=" * 50)
     print("GYM Analyzer ML API Starting...")
     print("=" * 50)
-    print("Endpoint: http://localhost:5000/analyze")
-    print("Method: POST with multipart/form-data")
+    print("Endpoints:")
+    print("  - http://localhost:5000/analyze (POST - video analysis)")
+    print("  - http://localhost:5000/analyze_frame (POST - frame analysis)")
     print("=" * 50)
     app.run(host='0.0.0.0', port=5000, debug=True)
